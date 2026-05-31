@@ -10,7 +10,7 @@ from stable_baselines3 import PPO
 from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 from stable_baselines3.common.monitor import Monitor
 
-from envs.pricing_env import DynamicPricingEnv
+from envs.pricing_env import DynamicPricingEnv, DEFAULT_ENV_CONFIG
 from baselines.strategies import fixed_price, random_price, rule_based
 
 SEED = 42
@@ -67,28 +67,21 @@ def run_episode_baseline(strategy_fn, config, seed):
 
 
 def main():
-    config = {
-        "total_days": 30,
-        "max_stock": 50,
-        "base_price": 100.0,
-        "price_levels": [0.5, 0.75, 1.0, 1.25, 1.5],
-        "base_demand": 3.0,
-        "demand_elasticity": 1.5,
-        "holding_cost_per_unit": 0.1,
-        "leftover_penalty_per_unit": 20.0,
-    }
+    config = DEFAULT_ENV_CONFIG
 
     vec_env = DummyVecEnv([make_env(config)])
     vec_env = VecNormalize.load("models/vec_normalize.pkl", vec_env)
     vec_env.training = False
     model = PPO.load("models/ppo_pricing", env=vec_env)
 
-    outcomes = {}
-    outcomes["PPO (RL)"] = run_episode_rl(model, vec_env, config, SEED)
-    outcomes["Fixed (base)"] = run_episode_baseline(fixed_price(2), config, SEED)
-    outcomes["Fixed (markup)"] = run_episode_baseline(fixed_price(4), config, SEED)
-    outcomes["Fixed (discount)"] = run_episode_baseline(fixed_price(0), config, SEED)
-    outcomes["Rule-based"] = run_episode_baseline(rule_based, config, SEED)
+    outcomes = {"PPO (RL)": run_episode_rl(model, vec_env, config, SEED)}
+    for label, fn in [
+        ("Fixed (base)", fixed_price(2)),
+        ("Fixed (markup)", fixed_price(4)),
+        ("Fixed (discount)", fixed_price(0)),
+        ("Rule-based", rule_based),
+    ]:
+        outcomes[label] = run_episode_baseline(fn, config, SEED)
 
     fig, axes = plt.subplots(2, 2, figsize=(14, 10))
     days = np.arange(1, config["total_days"] + 1)
@@ -106,23 +99,16 @@ def main():
         # Panel 3: Cumulative profit
         axes[1, 0].plot(days[:d], rewards[:d], label=label, color=color, linewidth=2)
 
-    axes[0, 0].set_title("Daily Price Decisions")
-    axes[0, 0].set_xlabel("Day")
-    axes[0, 0].set_ylabel("Price (TL)")
-    axes[0, 0].legend(fontsize=8)
-    axes[0, 0].grid(alpha=0.3)
-
-    axes[0, 1].set_title("Stock Depletion")
-    axes[0, 1].set_xlabel("Day")
-    axes[0, 1].set_ylabel("Units Remaining")
-    axes[0, 1].legend(fontsize=8)
-    axes[0, 1].grid(alpha=0.3)
-
-    axes[1, 0].set_title("Cumulative Profit")
-    axes[1, 0].set_xlabel("Day")
-    axes[1, 0].set_ylabel("Profit (TL)")
-    axes[1, 0].legend(fontsize=8)
-    axes[1, 0].grid(alpha=0.3)
+    for ax, title, ylabel in [
+        (axes[0, 0], "Daily Price Decisions", "Price (TL)"),
+        (axes[0, 1], "Stock Depletion", "Units Remaining"),
+        (axes[1, 0], "Cumulative Profit", "Profit (TL)"),
+    ]:
+        ax.set_title(title)
+        ax.set_xlabel("Day")
+        ax.set_ylabel(ylabel)
+        ax.legend(fontsize=8)
+        ax.grid(alpha=0.3)
 
     axes[1, 1].axis("off")
     summary_lines = [

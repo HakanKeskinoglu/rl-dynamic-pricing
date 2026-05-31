@@ -4,16 +4,16 @@ Usage: python baselines/run_baselines.py
 """
 
 import numpy as np
-from envs.pricing_env import DynamicPricingEnv
+from envs.pricing_env import DynamicPricingEnv, DEFAULT_ENV_CONFIG
 from baselines.strategies import fixed_price, random_price, rule_based
 
 
 def evaluate_strategy(strategy, env_config: dict, episodes: int = 1000) -> dict:
     """Run a strategy for N episodes and return profit statistics."""
     profits = np.zeros(episodes)
+    env = DynamicPricingEnv(**env_config)
 
     for ep in range(episodes):
-        env = DynamicPricingEnv(**env_config)
         env.reset()
         terminated = truncated = False
         total_profit = 0.0
@@ -35,16 +35,7 @@ def evaluate_strategy(strategy, env_config: dict, episodes: int = 1000) -> dict:
 
 
 def main():
-    env_config = {
-        "total_days": 30,
-        "max_stock": 50,
-        "base_price": 100.0,
-        "price_levels": [0.5, 0.75, 1.0, 1.25, 1.5],
-        "base_demand": 3.0,
-        "demand_elasticity": 1.5,
-        "holding_cost_per_unit": 0.1,
-        "leftover_penalty_per_unit": 20.0,
-    }
+    env_config = DEFAULT_ENV_CONFIG
 
     strategies = {
         "Fixed (base price)": fixed_price(2),

@@ -46,10 +46,11 @@ class DynamicPricingEnv(gym.Env):
             dtype=np.float32,
         )
 
-        self.max_expected_demand = (
-            self.base_demand
-            * (self.base_price / self.price_levels[0]) ** self.demand_elasticity
+        self._prices = self.base_price * np.array(self.price_levels)
+        self._expected_demands = (
+            self.base_demand * (self.base_price / self._prices) ** self.demand_elasticity
         )
+        self.max_expected_demand = float(self._expected_demands[0])
 
         self._rng = np.random.default_rng(seed)
 
@@ -68,13 +69,8 @@ class DynamicPricingEnv(gym.Env):
         return self._obs(), {}
 
     def step(self, action: int):
-        price_mult = self.price_levels[action]
-        actual_price = self.base_price * price_mult
-
-        expected_demand = (
-            self.base_demand
-            * (self.base_price / actual_price) ** self.demand_elasticity
-        )
+        actual_price = self._prices[action]
+        expected_demand = self._expected_demands[action]
 
         raw_demand = self._rng.poisson(expected_demand)
         sales = min(raw_demand, self.current_stock)
@@ -87,18 +83,13 @@ class DynamicPricingEnv(gym.Env):
         holding_cost = self.holding_cost_per_unit * self.current_stock
         reward = revenue - holding_cost
 
-        terminated = False
-        truncated = False
-
-        if self.current_stock == 0:
-            terminated = True
+        terminated = self.current_stock == 0
 
         if self.current_day >= self.total_days:
-            leftover_penalty = self.leftover_penalty_per_unit * self.current_stock
-            reward -= leftover_penalty
+            reward -= self.leftover_penalty_per_unit * self.current_stock
             terminated = True
 
-        return self._obs(), reward, terminated, truncated, {}
+        return self._obs(), reward, terminated, False, {}
 
     def _obs(self) -> np.ndarray:
         day_norm = self.current_day / self.total_days
@@ -109,3 +100,15 @@ class DynamicPricingEnv(gym.Env):
             demand_norm = 0.0
 
         return np.array([day_norm, stock_norm, demand_norm], dtype=np.float32)
+
+
+DEFAULT_ENV_CONFIG = {
+    "total_days": 30,
+    "max_stock": 50,
+    "base_price": 100.0,
+    "price_levels": [0.5, 0.75, 1.0, 1.25, 1.5],
+    "base_demand": 3.0,
+    "demand_elasticity": 1.5,
+    "holding_cost_per_unit": 0.1,
+    "leftover_penalty_per_unit": 20.0,
+}

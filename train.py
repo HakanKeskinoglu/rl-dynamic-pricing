@@ -13,7 +13,7 @@ from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 from stable_baselines3.common.callbacks import EvalCallback, StopTrainingOnNoModelImprovement
 from stable_baselines3.common.monitor import Monitor
 
-from envs.pricing_env import DynamicPricingEnv
+from envs.pricing_env import DynamicPricingEnv, DEFAULT_ENV_CONFIG
 
 
 BEST_BASELINE = 6802.4  # fixed heavy-markup strategy
@@ -32,8 +32,8 @@ def make_env(config, seed=None):
 def evaluate(model, vec_norm_env, config, episodes=100):
     """Deterministic evaluation using raw env, normalizing obs through vec_norm."""
     rewards = np.zeros(episodes)
+    env = DynamicPricingEnv(**config)
     for ep in range(episodes):
-        env = DynamicPricingEnv(**config)
         obs, _ = env.reset()
         terminated = truncated = False
         while not (terminated or truncated):
@@ -57,16 +57,7 @@ def main():
 
     total_timesteps = 50_000 if args.quick else args.timesteps
 
-    env_config = {
-        "total_days": 30,
-        "max_stock": 50,
-        "base_price": 100.0,
-        "price_levels": [0.5, 0.75, 1.0, 1.25, 1.5],
-        "base_demand": 3.0,
-        "demand_elasticity": 1.5,
-        "holding_cost_per_unit": 0.1,
-        "leftover_penalty_per_unit": 20.0,
-    }
+    env_config = DEFAULT_ENV_CONFIG
 
     vec_env = DummyVecEnv([make_env(env_config, seed=42)])
     vec_env = VecNormalize(vec_env, norm_obs=True, norm_reward=True, gamma=0.99)
