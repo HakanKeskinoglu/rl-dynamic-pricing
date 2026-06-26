@@ -16,7 +16,7 @@ from stable_baselines3.common.monitor import Monitor
 from envs.pricing_env import DynamicPricingEnv, DEFAULT_ENV_CONFIG
 
 
-BEST_BASELINE = 6802.4  # fixed heavy-markup strategy
+BEST_BASELINE = 6582.4  # v2: best FIXED price (150 TL) on randomized regime
 
 
 def make_env(config, seed=None):

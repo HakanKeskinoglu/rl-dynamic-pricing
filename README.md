@@ -10,6 +10,34 @@ penalty of leftover stock at the end of the season.
 > [Limitations](#limitations). The point is the RL formulation and engineering,
 > not a deployable pricing system.
 
+## The v1 → v2 story
+
+**v1 was too easy.** The environment drew demand from a *fixed* `base_demand`
+every episode, so the regime never changed. Under a stationary regime the
+optimal policy really is just "set the best fixed price" — and RL could only
+beat it by a noisy ~1.5%, which is not a meaningful win.
+
+**v2 makes the regime random.** Each `reset()` now draws `base_demand` uniformly
+from `[2.0, 4.0]` (a 2× range). A single fixed price can no longer be optimal
+across all regimes: in low regimes a high price leaves stock on the shelf (you
+eat the leftover penalty), in high regimes the same price clears the inventory
+effortlessly (you leave margin on the table). Adaptation is now *mandatory* for
+optimal performance.
+
+Two silent correctness bugs were also fixed as part of v2 (both caught by tests
+written before the code — see `tests/test_env.py`):
+
+- **Regime cache staleness.** `_expected_demands` was computed once in `__init__`
+  and never refreshed after `reset()` re-drew `base_demand`, so `step()` would
+  sample Poisson noise from the *previous* regime while the agent observed the
+  *new* one. Now recomputed every reset.
+- **Regime-relative normalization.** The demand normalization scale used to be
+  derived from the per-episode `base_demand`, which made the same absolute
+  demand map to different normalized values across regimes — i.e. the agent could
+  *not* infer the regime from its observation. The scale is now a single fixed
+  constant (`demand_high × lowest-price factor`) computed once in `__init__`, so
+  the absolute demand level — and hence the regime — stays observable.
+
 ---
 
 ## Problem
@@ -44,21 +72,31 @@ To practice four things end to end:
 
 ## Features
 
-- **Custom Gymnasium environment** — `envs/pricing_env.py`
-- **PPO agent** via Stable-Baselines3 (`MlpPolicy`, vector flat observations)
-- **Baseline strategies** — fixed price, random, and a rule-based heuristic, so
-  the RL agent's value can be measured against a real bar
+- **Custom Gymnasium environment** — `envs/pricing_env.py` with regime
+  randomization (`demand_low` / `demand_high` drawn fresh each `reset()`).
+- **PPO agent** via Stable-Baselines3 (`MlpPolicy`, `VecNormalize` observations
+  and rewards, `EvalCallback` with early stop).
+- **Baseline strategies** — every fixed price level (grid search finds the
+  honest "best fixed"), a rule-based heuristic with oracle regime access, and a
+  stronger *observation-only* adaptive rule-based controller that estimates the
+  regime from its own `(action, demand)` history.
 - **Unit tests** for the environment (`tests/`) — episode length, termination,
-  reward/penalty correctness
-- **Evaluation + visualization** — pricing decisions, stock depletion, and
-  cumulative profit over a season
+  reward/penalty correctness, regime randomization, freshness of the demand
+  cache, fixed vs regime-relative normalization, two-end calibration, and SB3
+  `check_env` API conformance.
+- **Paired evaluation + visualization** — `evaluate.py` runs every policy on
+  the *same* episode seed set (identical regime draws) so inter-episode regime
+  variance cancels in the per-episode difference and the standard error of that
+  difference is small. Also produces a single-episode trajectory chart.
 
 ---
 
 ## Results
 
-*Measured over 500 episodes on the same configuration (30 days, 50 max stock,
-base price 100 TL, 5 price levels, demand elasticity 1.5).*
+### v1 — stationary regime (fixed `base_demand = 3.0`)
+
+*500 episodes.* The regime never changed, so the optimal policy was a fixed
+price. RL only edged out the best fixed price by ~1.5% — within the noise.
 
 | Strategy | Mean Profit (TL) | Std |
 |---|---|---|
@@ -69,11 +107,41 @@ base price 100 TL, 5 price levels, demand elasticity 1.5).*
 | Random | 3,952 | 498 |
 | Fixed (deep discount, 50 TL) | 2,488 | 3 |
 
-The PPO agent earns **1.5% more** than the best non-RL baseline, with **27% lower
-variance** (std 511 vs 700). The performance chart below shows a representative
-single-episode trajectory:
+### v2 — randomized regime (`base_demand ∈ [2.0, 4.0]` per episode)
+
+*500 episodes, paired (identical regime draws for every policy).* Because the
+optimal fixed price now varies with the regime, "best fixed" is no longer
+optimal on average. PPO beats it by a clear, statistically significant margin
+in the paired test (`mean(diff) > 2·SE(diff)` is the bar; here `> 3·SE`).
+
+| Policy | Mean Profit (TL) | Std |
+|---|---|---|
+| **PPO (RL)** | **6,670** | 794 |
+| Best fixed (150 TL) | 6,426 | 1,224 |
+| Rule-based (adaptive) | 6,500 | 745 |
+| Rule-based (oracle) | 6,238 | 483 |
+
+Paired per-episode differences (regime variance cancels):
+
+| Comparison | mean(diff) | SE(diff) | t | verdict |
+|---|---|---|---|---|
+| PPO − Best fixed (150 TL) | **+245** | 27 | **9.08** | **STRONG (>3·SE)** |
+| PPO − Rule-based (adaptive) | +171 | 18 | 9.30 | STRONG |
+| PPO − Rule-based (oracle) | +433 | 19 | 23.0 | STRONG |
+
+**PPO beats the best fixed price by ~3.8% in the paired comparison**, with a
+*t*-statistic of 9 — far above the `2·SE` success bar. In v1 the same env
+returned a noisy ~1.5% because the regime never changed; making the regime
+random is what turned a vacuous problem into a real one and let RL demonstrate
+genuine adaptation. The single-episode trajectory chart below shows a
+representative run:
 
 ![Performance chart](portfolio_performance_chart.png)
+
+> Regime randomization is what creates the adaptation problem. The two silent
+> env bugs (stale demand cache and regime-relative normalization) had to be
+> fixed first — without them the agent would have been silently taught the
+> wrong `step()` distribution and a regime-blind observation.
 
 ---
 
@@ -82,14 +150,16 @@ single-episode trajectory:
 ```
 rl-dynamic-pricing/
 ├── envs/
-│   └── pricing_env.py        # Custom Gymnasium environment
+│   └── pricing_env.py        # Custom Gymnasium environment (regime-randomized)
 ├── baselines/
-│   └── strategies.py         # Fixed / random / rule-based policies
+│   ├── strategies.py         # Fixed / random / rule-based / adaptive policies
+│   └── run_baselines.py       # Grid-search + baseline profit table
 ├── tests/
-│   └── test_env.py           # Environment unit tests
+│   └── test_env.py           # Environment unit tests (v1 + v2)
 ├── train.py                  # Train the PPO agent
-├── evaluate.py               # Evaluate + plot RL vs. baselines
+├── evaluate.py               # Paired evaluation + trajectory chart
 ├── requirements.txt
+├── LICENSE
 └── README.md
 ```
 
@@ -109,6 +179,7 @@ pip install -r requirements.txt
 gymnasium
 stable-baselines3
 numpy
+scipy
 matplotlib
 seaborn
 pytest
@@ -122,12 +193,18 @@ pytest
 # Run the environment tests first — they should pass before you train anything
 pytest
 
-# Train the PPO agent
+# Train the PPO agent (500k steps by default; --quick for a 50k sanity check)
 python train.py
 
-# Evaluate the trained agent against the baselines and produce the chart
+# Paired evaluation: every policy on the same regime draws (README numbers)
 python evaluate.py
+
+# Single-episode trajectory chart (saves portfolio_performance_chart.png)
+python evaluate.py --chart
 ```
+
+Training writes `models/ppo_pricing.zip` + `models/vec_normalize.pkl` and logs to
+`logs/` (TensorBoard). Both are git-ignored (regenerate from `train.py`).
 
 ---
 

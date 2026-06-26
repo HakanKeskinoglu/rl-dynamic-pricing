@@ -1,4 +1,7 @@
-"""Phase 1: Environment tests — write BEFORE the implementation (TDD)."""
+"""Environment tests — written BEFORE the implementation (TDD).
+
+Phase 1 (roadmap_2.md): new RED tests for the regime-randomized env.
+"""
 
 import numpy as np
 import pytest
@@ -18,6 +21,23 @@ def env_default():
 def env_small():
     """Small env for fast termination tests."""
     return DynamicPricingEnv(total_days=10, max_stock=20, seed=42)
+
+
+@pytest.fixture
+def env_randomized():
+    """Regime-randomized env: base_demand drawn per-reset from [demand_low, demand_high].
+
+    demand_high=4.0 (not 6.0) so that high-regime × high-price does NOT trivialize
+    the problem — see TestTwoEndCalibration. This is the v2 default config.
+    """
+    return DynamicPricingEnv(
+        total_days=30, max_stock=50,
+        base_price=100.0,
+        price_levels=[0.5, 0.75, 1.0, 1.25, 1.5],
+        demand_low=2.0, demand_high=4.0,
+        demand_elasticity=1.5,
+        seed=42,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -272,3 +292,232 @@ class TestRewardComponents:
         # Each day: revenue=0, holding_cost=-10, so reward ≈ -10/day
         assert all(r <= -9.0 for r in rewards[:-1]), \
             f"Daily rewards {rewards} should reflect holding costs on unsold stock"
+
+
+# ===========================================================================
+# Phase 1 (roadmap_2.md) — regime-randomization tests.
+#
+# These expect new behavior: base_demand is drawn per reset() from
+# [demand_low, demand_high]; _expected_demands is refreshed each reset;
+# the demand-normalization scale is a single FIXED constant computed once in
+# __init__ from the highest-possible regime (so the regime stays observable).
+# All tests below must currently FAIL against the unchanged env (RED).
+# ===========================================================================
+
+
+# ---------------------------------------------------------------------------
+# 9. base_demand randomization across resets (regime)
+# ---------------------------------------------------------------------------
+
+class TestBaseDemandRandomization:
+    def test_different_seeds_give_different_base_demand(self, env_randomized):
+        """Two resets with different seeds must (with overwhelming probability)
+        produce different base_demand values — i.e. the regime varies per episode."""
+        env_randomized.reset(seed=1)
+        d1 = env_randomized.base_demand
+        env_randomized.reset(seed=9999)
+        d2 = env_randomized.base_demand
+        assert d1 != d2, (
+            f"base_demand should vary across episodes, got {d1} == {d2}"
+        )
+
+    def test_same_seed_reproduces_base_demand(self, env_randomized):
+        """Same seed => identical regime (reproducibility for paired evaluation)."""
+        env_randomized.reset(seed=7)
+        d1 = env_randomized.base_demand
+        env_randomized.reset(seed=7)
+        d2 = env_randomized.base_demand
+        assert d1 == d2, f"Same seed must reproduce base_demand ({d1} vs {d2})"
+
+    def test_base_demand_within_configured_range(self, env_randomized):
+        """All sampled regimes must lie in [demand_low, demand_high]."""
+        lo, hi = env_randomized.demand_low, env_randomized.demand_high
+        for s in range(200):
+            env_randomized.reset(seed=s)
+            assert lo <= env_randomized.base_demand <= hi, (
+                f"base_demand {env_randomized.base_demand} out of [{lo}, {hi}]"
+            )
+
+
+# ---------------------------------------------------------------------------
+# 10. Regime is constant within an episode (no drift mid-episode)
+# ---------------------------------------------------------------------------
+
+class TestRegimeConstantWithinEpisode:
+    def test_base_demand_unchanged_during_steps(self, env_randomized):
+        """Once drawn at reset(), base_demand must not change between steps."""
+        env_randomized.reset(seed=5)
+        d0 = env_randomized.base_demand
+        for _ in range(env_randomized.total_days):
+            _, _, terminated, truncated, _ = env_randomized.step(0)
+            assert env_randomized.base_demand == d0, (
+                "base_demand drifted within an episode — regime must be fixed"
+            )
+            if terminated or truncated:
+                break
+
+
+# ---------------------------------------------------------------------------
+# 11. 🔪 _expected_demands refreshed after reset (silent killer #1)
+# ---------------------------------------------------------------------------
+
+class TestExpectedDemandsFreshness:
+    def test_expected_demands_match_current_base_demand(self, env_randomized):
+        """After reset(), _expected_demands must equal
+        base_demand * (base_price / _prices) ** elasticity using the CURRENT
+        (just-drawn) base_demand — not a stale __init__ copy."""
+        for s in (1, 2, 3, 42, 99):
+            env_randomized.reset(seed=s)
+            expected = (
+                env_randomized.base_demand
+                * (env_randomized.base_price / env_randomized._prices)
+                ** env_randomized.demand_elasticity
+            )
+            np.testing.assert_array_almost_equal(
+                env_randomized._expected_demands, expected, decimal=6,
+                err_msg=f"seed={s}: _expected_demands stale after reset()",
+            )
+
+    def test_expected_demands_change_with_regime(self, env_randomized):
+        """Two resets yielding different base_demand must produce
+        different _expected_demands vectors (scales linearly with base_demand)."""
+        env_randomized.reset(seed=1)
+        ed1 = env_randomized._expected_demands.copy()
+        d1 = env_randomized.base_demand
+
+        # find a seed that gives a genuinely different regime
+        for s in range(2, 50):
+            env_randomized.reset(seed=s)
+            if env_randomized.base_demand != d1:
+                break
+        else:
+            pytest.fail("Could not find two seeds with different base_demand")
+
+        assert not np.allclose(ed1, env_randomized._expected_demands), (
+            "_expected_demands did not change despite a new regime — stale cache"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 12. 🔪 Fixed (regime-independent) demand-normalization scale
+#     (silent killer #2)
+# ---------------------------------------------------------------------------
+
+class TestFixedNormalizationScale:
+    def test_max_expected_demand_uses_high_regime_bound(self, env_randomized):
+        """The normalization denominator must be computed from the highest-possible
+        regime (demand_high × lowest-price factor), NOT from the per-episode
+        base_demand. Therefore it must be constant across resets."""
+        first = env_randomized.max_expected_demand
+        for s in range(1, 50):
+            env_randomized.reset(seed=s)
+            assert env_randomized.max_expected_demand == first, (
+                f"max_expected_demand changed across resets: "
+                f"{first} vs {env_randomized.max_expected_demand} (seed={s}) "
+                f"— scale must be regime-independent"
+            )
+
+    def test_same_absolute_demand_same_normalized_value(self, env_randomized):
+        """🔪 Same absolute last_demand under different regimes must map to the
+        SAME normalized value (i.e. normalization is NOT regime-relative)."""
+        env_randomized.reset(seed=1)
+        env_randomized.last_demand = 10.0
+        norm_first = env_randomized._obs()[2]
+
+        # find a reset that yields a genuinely different regime
+        d1 = env_randomized.base_demand
+        for s in range(2, 50):
+            env_randomized.reset(seed=s)
+            if env_randomized.base_demand != d1:
+                break
+        else:
+            pytest.fail("Could not find two seeds with different base_demand")
+
+        env_randomized.last_demand = 10.0
+        norm_other = env_randomized._obs()[2]
+
+        assert abs(norm_first - norm_other) < 1e-6, (
+            f"Same absolute demand (10.0) normalized differently across regimes: "
+            f"{norm_first} vs {norm_other} — regime is leaking into the scale"
+        )
+
+    def test_different_absolute_demand_different_normalized_value(self, env_randomized):
+        """Different absolute last_demand values must produce different normalized
+        values — the absolute demand level (hence the regime) must be readable
+        from the observation."""
+        env_randomized.reset(seed=3)
+        scale = env_randomized.max_expected_demand
+
+        env_randomized.last_demand = 0.3 * scale
+        low_norm = env_randomized._obs()[2]
+
+        env_randomized.last_demand = 0.8 * scale
+        high_norm = env_randomized._obs()[2]
+
+        assert high_norm > low_norm, (
+            "Larger absolute demand must yield larger normalized demand; "
+            f"{low_norm} vs {high_norm}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 13. Two-end calibration across the regime range
+# ---------------------------------------------------------------------------
+
+class TestTwoEndCalibration:
+    def test_lowest_regime_lowest_price_can_clear_stock(self):
+        """At the LOWEST regime × LOWEST price, total expected demand must exceed
+        max_stock — otherwise selling out is mathematically impossible."""
+        env = DynamicPricingEnv(
+            total_days=30, max_stock=50, base_price=100.0,
+            price_levels=[0.5, 0.75, 1.0, 1.25, 1.5],
+            demand_low=2.0, demand_high=4.0, demand_elasticity=1.5,
+            seed=0,
+        )
+        lowest_price = env.base_price * env.price_levels[0]
+        expected_daily = env.demand_low * (env.base_price / lowest_price) ** env.demand_elasticity
+        total_expected = expected_daily * env.total_days
+        assert total_expected > env.max_stock, (
+            f"Low regime × low price can't clear stock: total_expected={total_expected:.1f} "
+            f"<= max_stock={env.max_stock}"
+        )
+
+    def test_highest_regime_highest_price_not_trivial(self):
+        """At the HIGHEST regime × HIGHEST price, total expected demand must stay
+        below ~1.5× max_stock — otherwise the problem is trivial (just set the
+        highest price and sell out effortlessly)."""
+        env = DynamicPricingEnv(
+            total_days=30, max_stock=50, base_price=100.0,
+            price_levels=[0.5, 0.75, 1.0, 1.25, 1.5],
+            demand_low=2.0, demand_high=4.0, demand_elasticity=1.5,
+            seed=0,
+        )
+        highest_price = env.base_price * env.price_levels[-1]
+        expected_daily = env.demand_high * (env.base_price / highest_price) ** env.demand_elasticity
+        total_expected = expected_daily * env.total_days
+        assert total_expected < 1.5 * env.max_stock, (
+            f"High regime × high price trivializes the problem: "
+            f"total_expected={total_expected:.1f} >= 1.5×max_stock={1.5*env.max_stock}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 14. Gymnasium / SB3 API conformance
+# ---------------------------------------------------------------------------
+
+class TestGymnasiumApiConformance:
+    def test_check_env_passes(self, env_randomized):
+        """stable-baselines3 check_env validates the full Gymnasium contract
+        (reset signature, step 5-tuple, space containment, RNG handling)."""
+        from stable_baselines3.common.env_checker import check_env
+        # Should not raise.
+        check_env(env_randomized, warn=True)
+
+    def test_reset_seeds_np_random(self, env_randomized):
+        """super().reset(seed=) seeds self.np_random; calling reset(seed=s) twice
+        should produce identical RNG streams (used by check_env)."""
+        env_randomized.reset(seed=11)
+        a = env_randomized.np_random.integers(0, 10**6)
+        env_randomized.reset(seed=11)
+        b = env_randomized.np_random.integers(0, 10**6)
+        assert a == b, "reset(seed=s) must re-seed np_random reproducibly"

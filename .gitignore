@@ -14,6 +14,10 @@ env/
 # Training artifacts (TensorBoard logs)
 logs/
 
+# Trained model binaries — large, regenerable from train.py
+models/*.zip
+models/*.pkl
+
 # IDE
 .vscode/
 .idea/
